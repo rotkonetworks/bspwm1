@@ -1,3 +1,33 @@
+# v1.7.6
+
+### Added (wlroots)
+
+- Support for `zwp_virtual_keyboard_v1` and `zwlr_virtual_pointer_v1` so remote
+  desktop servers (`wlq`) and synthetic input tools (`wtype`, `desk-pointer`)
+  can inject keyboard and pointer events. Virtual pointers map absolute motion
+  to their suggested output.
+
+### Fixed (wlroots)
+
+- **Popups crashed the compositor under wlroots 0.20** with
+  `wlr_xdg_surface_schedule_configure: Assertion 'surface->initialized' failed`
+  when Chromium, GTK or Waybar opened a popup whose parent was already set.
+  `wlr_xdg_popup_unconstrain_from_box()` is now deferred until `initial_commit`
+  and gated on `base->initialized`.
+- Layer-shell `xdg_popup` parents are attached on `initial_commit` before
+  unconstraining/configuring.
+- Popup and layer-surface `data` pointers are cleared on destroy to avoid stale
+  references.
+- Seat keyboard focus now updates even when no keyboard is attached, so a
+  short-lived virtual keyboard (`wtype`, reconnecting viewer) types into the
+  newly focused window instead of the previous one.
+
+### Packaging
+
+- `bspwm1-wl`: moved `xorg-xwayland` from `depends` to `optdepends` so
+  pure-Wayland and headless installs do not pull in Xorg unless legacy X11 app
+  support is wanted.
+
 # v1.7.5
 
 ### Fixed
