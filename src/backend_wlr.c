@@ -65,6 +65,8 @@
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_virtual_keyboard_v1.h>
+#include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_data_control_v1.h>
@@ -261,6 +263,9 @@ static struct {
 
 	struct wlr_seat *seat;
 	struct wl_listener new_input;
+	/* Input injected by clients: remote desktop servers, wtype, ydotool-style tools. */
+	struct wl_listener new_virtual_keyboard;
+	struct wl_listener new_virtual_pointer;
 	struct wl_listener request_cursor;
 	struct wl_listener request_set_selection;
 	struct wl_listener request_set_primary_selection;
@@ -1009,15 +1014,82 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data)
 	wl_list_insert(&server.toplevels, &tl->link);
 }
 
+static bool xdg_popup_attach_parent(struct wlr_xdg_popup *popup)
+{
+	if (!popup || !popup->parent || popup->base->data)
+		return popup && popup->base->data != NULL;
+
+	struct wlr_scene_tree *parent_tree = NULL;
+	struct wlr_xdg_surface *parent =
+		wlr_xdg_surface_try_from_wlr_surface(popup->parent);
+	if (parent) {
+		parent_tree = parent->data;
+	} else {
+		/* waybar menus/tooltips and launcher popups have a layer surface
+		 * as parent; layer-shell clients create the xdg_popup with
+		 * parent == NULL and attach it via zwlr_layer_surface_v1.get_popup
+		 * before the initial commit. */
+		struct wlr_layer_surface_v1 *lparent =
+			wlr_layer_surface_v1_try_from_wlr_surface(popup->parent);
+		if (lparent && lparent->data) {
+			struct bspwm_wlr_layer_surface *ls = lparent->data;
+			if (ls->scene)
+				parent_tree = ls->scene->tree;
+		}
+	}
+	if (!parent_tree) return false;
+	popup->base->data = wlr_scene_xdg_surface_create(parent_tree, popup->base);
+	return popup->base->data != NULL;
+}
+
+static void xdg_popup_unconstrain(struct wlr_xdg_popup *popup)
+{
+	/* Let the positioner's flip/slide rules keep the popup on screen:
+	 * give it the output box in the parent surface's coordinate space.
+	 * Must only run after initial_commit (when base->initialized is true),
+	 * otherwise wlroots 0.20 asserts inside wlr_xdg_surface_schedule_configure. */
+	if (!popup || !popup->parent || !popup->base->data || !popup->base->initialized)
+		return;
+	struct wlr_scene_tree *tree = popup->base->data;
+	struct wlr_scene_tree *parent_tree = tree->node.parent;
+	if (!parent_tree)
+		return;
+	int lx, ly;
+	wlr_scene_node_coords(&parent_tree->node, &lx, &ly);
+	struct wlr_output *out = wlr_output_layout_output_at(server.output_layout, lx, ly);
+	if (!out)
+		out = wlr_output_layout_get_center_output(server.output_layout);
+	if (!out)
+		return;
+	struct wlr_box obox;
+	wlr_output_layout_get_box(server.output_layout, out, &obox);
+	if (obox.width <= 0 || obox.height <= 0)
+		return;
+	struct wlr_box box = {
+		.x = obox.x - lx,
+		.y = obox.y - ly,
+		.width = obox.width,
+		.height = obox.height,
+	};
+	wlr_xdg_popup_unconstrain_from_box(popup, &box);
+}
+
 static void xdg_popup_commit(struct wl_listener *listener, void *data)
 {
 	struct bspwm_wlr_popup *p = wl_container_of(listener, p, commit);
 	(void)data;
 
 	/* Same contract as toplevels: no configure after the initial commit
-	 * means the popup (menu, tooltip, combo box) never maps. */
+	 * means the popup (menu, tooltip, combo box) never maps. Layer-shell
+	 * popups receive their parent after new_popup and before initial_commit. */
 	if (p->xdg_popup->base->initial_commit) {
-		wlr_xdg_surface_schedule_configure(p->xdg_popup->base);
+		if (!p->xdg_popup->base->data)
+			xdg_popup_attach_parent(p->xdg_popup);
+		if (p->xdg_popup->base->data) {
+			xdg_popup_unconstrain(p->xdg_popup);
+			if (p->xdg_popup->base->initialized)
+				wlr_xdg_surface_schedule_configure(p->xdg_popup->base);
+		}
 	}
 }
 
@@ -1025,6 +1097,7 @@ static void xdg_popup_destroy(struct wl_listener *listener, void *data)
 {
 	struct bspwm_wlr_popup *p = wl_container_of(listener, p, destroy);
 	(void)data;
+	p->xdg_popup->base->data = NULL;
 	wl_list_remove(&p->commit.link);
 	wl_list_remove(&p->destroy.link);
 	free(p);
@@ -1035,38 +1108,8 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data)
 	(void)listener;
 	struct wlr_xdg_popup *popup = data;
 
-	struct wlr_scene_tree *parent_tree = NULL;
-	struct wlr_xdg_surface *parent =
-		wlr_xdg_surface_try_from_wlr_surface(popup->parent);
-	if (parent) {
-		parent_tree = parent->data;
-	} else {
-		/* waybar menus/tooltips and launcher popups have a layer surface
-		 * as parent; they never mapped because this returned early. */
-		struct wlr_layer_surface_v1 *lparent =
-			wlr_layer_surface_v1_try_from_wlr_surface(popup->parent);
-		if (lparent && lparent->data) {
-			struct bspwm_wlr_layer_surface *ls = lparent->data;
-			parent_tree = ls->scene->tree;
-		}
-	}
-	if (!parent_tree) return;
-	popup->base->data = wlr_scene_xdg_surface_create(parent_tree, popup->base);
-
-	/* Let the positioner's flip/slide rules keep the popup on screen:
-	 * give it the output box in the parent surface's coordinate space. */
-	{
-		int lx, ly;
-		wlr_scene_node_coords(&parent_tree->node, &lx, &ly);
-		struct wlr_output *out = wlr_output_layout_output_at(server.output_layout, lx, ly);
-		if (out) {
-			struct wlr_box obox;
-			wlr_output_layout_get_box(server.output_layout, out, &obox);
-			struct wlr_box box = { .x = obox.x - lx, .y = obox.y - ly,
-			                       .width = obox.width, .height = obox.height };
-			wlr_xdg_popup_unconstrain_from_box(popup, &box);
-		}
-	}
+	if (popup->parent)
+		xdg_popup_attach_parent(popup);
 
 	struct bspwm_wlr_popup *p = calloc(1, sizeof(*p));
 	if (!p) return;
@@ -1251,7 +1294,7 @@ static void pointer_destroy(struct wl_listener *listener, void *data)
 	update_seat_capabilities();
 }
 
-static void server_new_keyboard(struct wlr_input_device *device)
+static void server_add_keyboard(struct wlr_input_device *device, bool default_keymap)
 {
 	struct wlr_keyboard *wlr_keyboard = wlr_keyboard_from_input_device(device);
 
@@ -1260,12 +1303,15 @@ static void server_new_keyboard(struct wlr_input_device *device)
 
 	kb->wlr_keyboard = wlr_keyboard;
 
-	struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	struct xkb_keymap *keymap = xkb_keymap_new_from_names(ctx, NULL,
-		XKB_KEYMAP_COMPILE_NO_FLAGS);
-	wlr_keyboard_set_keymap(wlr_keyboard, keymap);
-	xkb_keymap_unref(keymap);
-	xkb_context_unref(ctx);
+	/* A virtual keyboard brings its own keymap. */
+	if (default_keymap) {
+		struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+		struct xkb_keymap *keymap = xkb_keymap_new_from_names(ctx, NULL,
+			XKB_KEYMAP_COMPILE_NO_FLAGS);
+		wlr_keyboard_set_keymap(wlr_keyboard, keymap);
+		xkb_keymap_unref(keymap);
+		xkb_context_unref(ctx);
+	}
 	wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600);
 
 	kb->modifiers.notify = keyboard_modifiers;
@@ -1277,6 +1323,11 @@ static void server_new_keyboard(struct wlr_input_device *device)
 
 	wlr_seat_set_keyboard(server.seat, wlr_keyboard);
 	wl_list_insert(&server.keyboards, &kb->link);
+}
+
+static void server_new_keyboard(struct wlr_input_device *device)
+{
+	server_add_keyboard(device, true);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1620,6 +1671,26 @@ static void server_new_input(struct wl_listener *listener, void *data)
 	update_seat_capabilities();
 }
 
+static void server_new_virtual_keyboard(struct wl_listener *listener, void *data)
+{
+	(void)listener;
+	struct wlr_virtual_keyboard_v1 *vk = data;
+	server_add_keyboard(&vk->keyboard.base, false);
+	update_seat_capabilities();
+}
+
+static void server_new_virtual_pointer(struct wl_listener *listener, void *data)
+{
+	(void)listener;
+	struct wlr_virtual_pointer_v1_new_pointer_event *ev = data;
+	struct wlr_input_device *device = &ev->new_pointer->pointer.base;
+	server_new_pointer(device);
+	/* Absolute motion from this pointer spans the output it was made for. */
+	if (ev->suggested_output)
+		wlr_cursor_map_input_to_output(server.cursor, device, ev->suggested_output);
+	update_seat_capabilities();
+}
+
 static void seat_request_cursor(struct wl_listener *listener, void *data)
 {
 	(void)listener;
@@ -1900,6 +1971,7 @@ static void layer_surface_destroy(struct wl_listener *listener, void *data)
 	 * windows. Without this, killing waybar leaves m->padding stuck. */
 	struct wlr_output *wlr_out = ls->layer_surface->output;
 
+	ls->layer_surface->data = NULL;
 	wl_list_remove(&ls->map.link);
 	wl_list_remove(&ls->unmap.link);
 	wl_list_remove(&ls->destroy.link);
@@ -2492,6 +2564,16 @@ int backend_init(int *default_screen)
 	wl_list_init(&server.keyboards);
 	server.new_input.notify = server_new_input;
 	wl_signal_add(&server.backend->events.new_input, &server.new_input);
+
+	/* Virtual keyboard and pointer (remote desktop, wtype, wlrctl) */
+	struct wlr_virtual_keyboard_manager_v1 *vkbd_mgr =
+		wlr_virtual_keyboard_manager_v1_create(server.wl_display);
+	server.new_virtual_keyboard.notify = server_new_virtual_keyboard;
+	wl_signal_add(&vkbd_mgr->events.new_virtual_keyboard, &server.new_virtual_keyboard);
+	struct wlr_virtual_pointer_manager_v1 *vptr_mgr =
+		wlr_virtual_pointer_manager_v1_create(server.wl_display);
+	server.new_virtual_pointer.notify = server_new_virtual_pointer;
+	wl_signal_add(&vptr_mgr->events.new_virtual_pointer, &server.new_virtual_pointer);
 	server.seat = wlr_seat_create(server.wl_display, "seat0");
 	server.request_cursor.notify = seat_request_cursor;
 	wl_signal_add(&server.seat->events.request_set_cursor, &server.request_cursor);
@@ -2606,6 +2688,8 @@ void backend_destroy(void)
 		wl_list_remove(&server.cursor_axis.link);
 		wl_list_remove(&server.cursor_frame.link);
 		wl_list_remove(&server.new_input.link);
+		wl_list_remove(&server.new_virtual_keyboard.link);
+		wl_list_remove(&server.new_virtual_pointer.link);
 		wl_list_remove(&server.request_cursor.link);
 		wl_list_remove(&server.request_set_selection.link);
 		wl_list_remove(&server.request_set_primary_selection.link);
@@ -2996,6 +3080,11 @@ void backend_set_input_focus(bspwm_wid_t win)
 		wlr_seat_keyboard_notify_enter(seat, surface,
 			keyboard->keycodes, keyboard->num_keycodes,
 			&keyboard->modifiers);
+	} else {
+		/* No keyboard right now (virtual ones come and go: wtype makes one
+		 * per call, the browser stream one per viewer). Move the focus all
+		 * the same, or the next keyboard types into the old window. */
+		wlr_seat_keyboard_notify_enter(seat, surface, NULL, 0, NULL);
 	}
 }
 
